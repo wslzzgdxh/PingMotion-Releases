@@ -1,0 +1,66 @@
+name: Publish signed Android APK
+on:
+  push:
+    branches: [android-delivery]
+    paths: ['PingMotion-Android.apk', 'release-notes.txt', '.github/workflows/android.yml']
+permissions:
+  contents: write
+concurrency:
+  group: android-delivery
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify official package, certificate and version
+        run: |
+          set -euo pipefail
+          apk=PingMotion-Android.apk
+          bt="$ANDROID_HOME/build-tools/35.0.0"
+          if [[ ! -x "$bt/apksigner" ]]; then sdkmanager 'build-tools;35.0.0'; fi
+          cert=$("$bt/apksigner" verify --print-certs "$apk" | awk '/certificate SHA-256 digest:/ {print $NF}')
+          test "$cert" = '67b629da79a58ee3724f535f2c938cb20b40eaee4be37e26b8bc47f9688f44e2'
+          "$bt/aapt2" dump badging "$apk" > "$RUNNER_TEMP/info"
+          grep -q "uses-permission: name='android.permission.REQUEST_INSTALL_PACKAGES'" "$RUNNER_TEMP/info"
+          pattern="^package: name='cn[.]pingmotion[.]remote[.]pose' versionCode='([1-9][0-9]*)' versionName='([0-9]{1,6}[.][0-9]{1,6}[.][0-9]{1,6})'"
+          [[ $(head -1 "$RUNNER_TEMP/info") =~ $pattern ]]
+          code=${BASH_REMATCH[1]}
+          version=${BASH_REMATCH[2]}
+          hash=$(sha256sum "$apk" | cut -d' ' -f1)
+          size=$(stat -c%s "$apk")
+          (( code > 10 && size > 0 && size <= 268435456 ))
+          jq -n --arg versionName "$version" --argjson versionCode "$code" \
+            --argjson size "$size" --arg sha256 "$hash" --rawfile notes release-notes.txt \
+            '{versionName: $versionName, versionCode: $versionCode, notes: $notes, size: $size, sha256: $sha256}' > "$RUNNER_TEMP/update.json"
+          jq -e '(.notes | length) > 0 and (.notes | length) <= 2000' "$RUNNER_TEMP/update.json"
+      - name: Publish and verify anonymous download before updating the v2 channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          metadata="$RUNNER_TEMP/update.json"
+          tag="v$(jq -r .versionName "$metadata")"
+          apk=PingMotion-Android.apk
+          root="repos/$GITHUB_REPOSITORY/contents"
+          args=()
+          if gh api "$root?ref=main" | jq -e 'any(.[]; .name == "update-v2.json")'; then
+            gh api "$root/update-v2.json?ref=main" > "$RUNNER_TEMP/prev"
+            jq -r .content "$RUNNER_TEMP/prev" | base64 -d > "$RUNNER_TEMP/old"
+            if cmp -s "$metadata" "$RUNNER_TEMP/old"; then exit 0; fi
+            (( $(jq -r .versionCode "$metadata") > $(jq -r .versionCode "$RUNNER_TEMP/old") ))
+            args=(-f "sha=$(jq -r .sha "$RUNNER_TEMP/prev")")
+          fi
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" "$apk" --target "$GITHUB_SHA" --latest \
+              --title "PingMotion Android $tag" --notes-file release-notes.txt
+          fi
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$apk"
+          curl --proto '=https' -fsSL --retry 5 --retry-all-errors --max-time 180 -o "$RUNNER_TEMP/check.apk" "$url"
+          cmp "$apk" "$RUNNER_TEMP/check.apk"
+          gh api --method PUT "$root/update-v2.json" -f branch=main -f "message=Android $tag" \
+            -f "content=$(base64 -w0 "$metadata")" "${args[@]}" --silent
+          echo "$url" >> "$GITHUB_STEP_SUMMARY"
